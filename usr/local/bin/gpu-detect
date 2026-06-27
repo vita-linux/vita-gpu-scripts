@@ -1,0 +1,254 @@
+#!/usr/bin/env bash
+
+set -o errexit    # Exit on error
+set -o nounset    # Exit on unset variables
+set -o pipefail   # Exit on pipe failure
+
+# Dry-run mode configuration
+DRY_RUN=${DRY_RUN:-false}
+
+# Logging configuration
+LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
+
+log() {
+    local level="$1"
+    local message="$2"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    # Create log directory if it doesn't exist
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+
+    # Print errors and warnings to stderr
+    if [ "$level" = "ERROR" ] || [ "$level" = "WARNING" ]; then
+        echo "[$level] $message" >&2
+    fi
+}
+
+# Caching configuration
+CACHE_DIR="${CACHE_DIR:-/tmp/gpu-cache}"
+CACHE_FILE="${CACHE_DIR}/gpu-info.cache"
+CACHE_TTL=300 # Cache valid for 5 minutes (300 seconds)
+
+is_cache_valid() {
+    if [ ! -f "$CACHE_FILE" ]; then
+        return 1
+    fi
+
+    local cache_age=$(($(date +%s) - $(stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0)))
+    if [ "$cache_age" -lt "$CACHE_TTL" ]; then
+        return 0
+    fi
+    return 1
+}
+
+read_cache() {
+    if is_cache_valid; then
+        cat "$CACHE_FILE"
+        return 0
+    fi
+    return 1
+}
+
+write_cache() {
+    mkdir -p "$CACHE_DIR" 2>/dev/null || true
+    echo "$1" > "$CACHE_FILE"
+}
+
+fallback_detection() {
+    local gpu_info=""
+
+    log "INFO" "Attempting fallback GPU detection methods"
+
+    # Fallback 1: Check /sys/class/drm for GPU devices
+    if [ -d /sys/class/drm ]; then
+        for card in /sys/class/drm/card*; do
+            if [ -f "$card/device/vendor" ] && [ -f "$card/device/device" ]; then
+                local vendor=$(cat "$card/device/vendor" 2>/dev/null)
+                local device=$(cat "$card/device/device" 2>/dev/null)
+                if [ -n "$vendor" ] && [ "$vendor" != "0x0000" ]; then
+                    gpu_info="PCI Device [$vendor:$device]"
+                    log "INFO" "Fallback detection via /sys/class/drm: $gpu_info"
+                    break
+                fi
+            fi
+        done
+    fi
+
+    # Fallback 2: Check kernel messages for GPU info
+    if [ -z "$gpu_info" ] && command -v dmesg >/dev/null 2>&1; then
+        gpu_info=$(dmesg 2>/dev/null | grep -i "gpu\|vga\|radeon\|nvidia\|intel" | tail -1)
+        if [ -n "$gpu_info" ]; then
+            log "INFO" "Fallback detection via dmesg: $gpu_info"
+        fi
+    fi
+
+    # Fallback 3: Check /proc/driver for existing GPU drivers
+    if [ -z "$gpu_info" ]; then
+        if [ -f /proc/driver/nvidia/version ]; then
+            gpu_info="NVIDIA GPU (detected via /proc/driver/nvidia)"
+            log "INFO" "Fallback detection via /proc/driver/nvidia"
+        elif ls /sys/module/amdgpu >/dev/null 2>&1; then
+            gpu_info="AMD GPU (amdgpu module loaded)"
+            log "INFO" "Fallback detection via amdgpu module"
+        elif ls /sys/module/i915 >/dev/null 2>&1; then
+            gpu_info="Intel GPU (i915 module loaded)"
+            log "INFO" "Fallback detection via i915 module"
+        fi
+    fi
+
+    if [ -n "$gpu_info" ]; then
+        echo "$gpu_info"
+        return 0
+    fi
+
+    return 1
+}
+
+# Universal GPU Detection Script
+detect_gpu() {
+    # Dry-run check
+    if [ "$DRY_RUN" = "true" ]; then
+        log "INFO" "Running in dry-run mode"
+        echo "DRY RUN: Would detect GPU using lspci"
+        echo "DRY RUN: Simulated GPU: NVIDIA GeForce RTX 3080 [10de:2206]"
+        echo "nvidia-open-dkms"
+        return 0
+    fi
+
+    # Try cache first
+    if is_cache_valid; then
+        log "INFO" "Using cached GPU detection results"
+        cat "$CACHE_FILE"
+        return 0
+    fi
+
+    log "INFO" "Starting GPU detection"
+
+    gpu_info=$(lspci -nn 2>/dev/null | grep -i "VGA\|3D controller") || {
+        log "WARNING" "lspci command failed, trying fallback detection"
+        gpu_info=$(fallback_detection) || {
+            log "ERROR" "All GPU detection methods failed"
+            echo "ERROR: No GPU detected using any method" >&2
+            return 1
+        }
+    }
+
+    if [ -z "$gpu_info" ]; then
+        echo "ERROR: No GPU detected"
+        echo "ERROR: No GPU detected" >&2
+        return 1
+    fi
+
+    log "INFO" "Detected GPU info: $gpu_info"
+    echo "Detected: $gpu_info" >&2
+    echo "$gpu_info" >&2
+    echo "" >&2
+
+    # Store result in cache before processing
+    local detection_result=""
+
+    # Check each GPU type and output drivers
+    if echo "$gpu_info" | grep -qi "NVIDIA"; then
+        detection_result=$(detect_nvidia)
+    fi
+    # Check for AMD
+    if echo "$gpu_info" | grep -qi "AMD\|Radeon"; then
+        if [ -n "$detection_result" ]; then
+            detection_result="$detection_result"$'\n'"$(detect_amd)"
+        else
+            detection_result=$(detect_amd)
+        fi
+    fi
+    # Check for Intel
+    if echo "$gpu_info" | grep -qi "Intel"; then
+        if [ -n "$detection_result" ]; then
+            detection_result="$detection_result"$'\n'"intel"
+        else
+            detection_result="intel"
+        fi
+    fi
+
+    # Write to cache
+    write_cache "$detection_result"
+
+    # Output result
+    echo "$detection_result"
+}
+
+detect_nvidia() {
+    device_id=$(echo "$gpu_info" | grep -oP '\[10de:\K[0-9a-f]{4}' | head -1)
+
+    if [ -z "$device_id" ]; then
+        log "ERROR" "Could not extract NVIDIA device ID from: $gpu_info"
+        echo "ERROR: Could not extract NVIDIA device ID" >&2
+        return 1
+    fi
+
+    log "INFO" "NVIDIA Device ID extracted: $device_id"
+
+    echo "NVIDIA Device ID: $device_id" >&2
+    device_dec=$((0x$device_id))
+
+    # Turing and newer: nvidia-open-dkms
+    if [ "$device_dec" -ge $((0x1e00)) ] && [ "$device_dec" -le $((0x2fff)) ]; then
+        echo "nvidia-open-dkms"
+    # Maxwell through Turing: nvidia-dkms
+    elif [ "$device_dec" -ge $((0x1340)) ] && [ "$device_dec" -lt $((0x1e00)) ]; then
+        echo "nvidia-dkms"
+    # Kepler: nvidia-470xx-dkms
+    elif [ "$device_dec" -ge $((0x0fc0)) ] && [ "$device_dec" -lt $((0x1340)) ]; then
+        echo "nvidia-470xx-dkms"
+    # Older: nvidia-390xx-dkms
+    else
+        echo "nvidia-390xx-dkms"
+    fi
+}
+
+detect_amd() {
+    # Modern AMD GPUs use amdgpu driver
+    # Legacy cards (pre-GCN) use radeon driver
+
+    # Extract AMD device ID using multiple patterns
+    local device_id=""
+
+    # Try multiple patterns for AMD PCI IDs
+    if echo "$gpu_info" | grep -qi "1002:"; then
+        device_id=$(echo "$gpu_info" | grep -oP '\[1002:\K[0-9a-f]{4}' | head -1)
+    elif echo "$gpu_info" | grep -qi "AMD/ATI"; then
+        # Alternative pattern for older AMD cards
+        device_id=$(echo "$gpu_info" | grep -oP 'AMD/ATI.*\[1002:\K[0-9a-f]{4}' | head -1)
+    fi
+
+    if [ -z "$device_id" ]; then
+        log "WARNING" "Could not extract AMD device ID, defaulting to amdgpu driver"
+        echo "xf86-video-amdgpu"  # Default to modern driver
+        return 0
+    fi
+
+    log "INFO" "AMD Device ID: $device_id"
+
+    # Convert hex to decimal for comparison
+    local device_dec=$((0x$device_id))
+
+    # Updated AMD GPU classification
+    # RDNA 3 (RX 7000 series): 0x7440+
+    # RDNA 2 (RX 6000 series): 0x73xx
+    # RDNA 1 (RX 5000 series): 0x73xx, 0x66xx
+    # GCN 5 (Vega): 0x6860-0x69ff
+    # GCN 4 (Polaris): 0x67xx
+    # GCN 3 (Tonga/Hawaii): 0x67xx, 0x66xx
+    # GCN 2 (Bonaire/Hawaii): 0x66xx
+    # GCN 1 (Southern Islands): 0x67xx, 0x66xx, 0x68xx
+
+    # GCN and newer (Southern Islands+): amdgpu
+    if [ "$device_dec" -ge $((0x6600)) ]; then
+        echo "xf86-video-amdgpu"
+
+    else
+        echo "xf86-video-ati"  # Legacy radeon driver
+    fi
+}
+
+detect_gpu

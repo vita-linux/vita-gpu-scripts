@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+
+set -o errexit    # Exit on error
+set -o nounset    # Exit on unset variables
+set -o pipefail   # Exit on pipe failure
+
+# Dry-run mode configuration
+DRY_RUN=${DRY_RUN:-false}
+
+# Logging configuration
+LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
+
+log() {
+    local level="$1"
+    local message="$2"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+
+    if [ "$level" = "ERROR" ] || [ "$level" = "WARNING" ]; then
+        echo "[$level] $message" >&2
+    fi
+}
+
+check_package_availability() {
+    local packages="$1"
+    local missing_packages=()
+
+    log "INFO" "Checking package availability..."
+
+    for pkg in $packages; do
+        if ! pacman -Si "$pkg" >/dev/null 2>&1; then
+            missing_packages+=("$pkg")
+            log "WARNING" "Package not found in repositories: $pkg"
+        fi
+    done
+
+    if [ ${#missing_packages[@]} -gt 0 ]; then
+        log "ERROR" "Missing packages: ${missing_packages[*]}"
+        echo "ERROR: The following packages are not available: ${missing_packages[*]}" >&2
+        return 1
+    fi
+
+    log "INFO" "All packages are available"
+    return 0
+}
+
+check_privileges() {
+    if [ "$EUID" -eq 0 ]; then
+        log "WARNING" "Running as root. This is acceptable but consider using sudo for specific commands."
+        return 0
+    fi
+
+    # Check if user has sudo privileges
+    if ! sudo -n true 2>/dev/null; then
+        log "ERROR" "Root privileges required. Please run with sudo."
+        echo "ERROR: Root privileges required. Please run with sudo." >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Intel Driver Installation Script
+wait_for_pacman() {
+    local seconds=0
+    while [ -e "/var/lib/pacman/db.lck" ]; do
+        echo "Waiting for pacman..."
+        sleep 5
+        seconds=$((seconds + 5))
+        [ "$seconds" -ge 30 ] && rm -f /var/lib/pacman/db.lck
+    done
+}
+
+install_intel_driver() {
+    # Dry-run check
+    if [ "$DRY_RUN" = "true" ]; then
+        log "INFO" "Running Intel driver installation in dry-run mode"
+        echo "DRY RUN: Intel driver installation script"
+        echo "DRY RUN: Would check for Intel GPU using gpu-detect"
+        echo "DRY RUN: Would install packages: intel vulkan-intel"
+        echo "DRY RUN: Would check for multilib and add lib32-vulkan-intel if available"
+        echo "DRY RUN: Would run mkinitcpio -P if kernel exists"
+        return 0
+    fi
+
+    log "INFO" "Starting Intel driver installation"
+
+    # Check privileges
+    check_privileges || return 1
+
+    driver=$(gpu-detect | grep intel | head -1) || {
+        log "ERROR" "Failed to run gpu-detect"
+        echo "Driver detection failed"
+        return 1
+    }
+    exit_code="$?"
+
+    log "INFO" "Detected Intel driver: $driver"
+
+    if [ "$exit_code" -ne 0 ] || [ -z "$driver" ]; then
+        echo "Driver detection failed"
+        return 1
+    fi
+
+    # Only proceed if INTEL driver is detected
+    if ! echo "$driver" | grep -q "intel"; then
+        echo "Not an INTEL GPU"
+        return 1
+    fi
+
+    packages="$driver vulkan-intel"
+
+    log "INFO" "Installing Intel GPU support packages: $packages"
+    echo "Installing Intel GPU support packages"
+
+    # Add lib32 support if multilib enabled
+    if pacman -Sl multilib &>/dev/null; then
+        packages="$packages lib32-vulkan-intel"
+    fi
+
+    wait_for_pacman
+
+    # Pre-check package availability
+    check_package_availability "$packages" || {
+        log "ERROR" "Aborting installation due to missing packages"
+        return 1
+    }
+
+    if pacman -S --needed --noconfirm "$packages"; then
+        log "INFO" "Intel vulkan installed successfully"
+        echo "Intel Vulkan installed successfully"
+        [ -f /boot/vmlinuz-linux ] && mkinitcpio -P
+        return 0
+    else
+        log "ERROR" "Intel driver installation failed"
+        echo "Installation failed"
+        return 1
+    fi
+}
+
+install_intel_driver

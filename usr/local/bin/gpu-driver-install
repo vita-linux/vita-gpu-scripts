@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+
+set -o errexit    # Exit on error
+set -o nounset    # Exit on unset variables
+set -o pipefail   # Exit on pipe failure
+
+# Dry-run mode configuration
+DRY_RUN=${DRY_RUN:-false}
+
+# Logging configuration
+LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
+
+log() {
+    local level="$1"
+    local message="$2"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+
+    if [ "$level" = "ERROR" ] || [ "$level" = "WARNING" ]; then
+        echo "[$level] $message" >&2
+    fi
+}
+
+show_progress() {
+    local current="$1"
+    local total="$2"
+    local width=50
+
+    local percent=$((current * 100 / total))
+    local filled=$((current * width / total))
+    local empty=$((width - filled))
+
+    printf "\r["
+    printf "%${filled}s" "" | tr ' ' ' '
+    printf "%${empty}s" "" | tr ' ' ' '
+    printf "] %3d%%" "$percent"
+
+    if [ "$current" -eq "$total" ]; then
+        printf "\n"
+    fi
+}
+
+check_privileges() {
+    if [ "$EUID" -eq 0 ]; then
+        log "WARNING" "Running as root, This is acceptable but consider using sudo for specific commands."
+        return 0
+    fi
+
+    # Check if user has sudo privileges
+    if ! sudo -n true 2>/dev/null; then
+        log "ERROR" "Root privileges required. Please run with sudo."
+        echo "ERROR: Root privileges required. Please run with sudo." >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# Master GPU Driver Installation Script
+
+# Dry-run check at script start
+if [ "$DRY_RUN" = "true" ]; then
+    log "INFO" "Running master installer in dry-run mode"
+    echo "DRY RUN: Master GPU driver installation script"
+    echo "DRY RUN: Would call gpu-detect to get driver recommendations"
+    echo "DRY RUN: Would process each driver and call appropriate installer"
+    exit 0
+fi
+
+log "INFO" "Starting master GPU driver installation"
+
+# Check privileges
+check_privileges || exit 1
+
+drivers=$(gpu-detect)
+exit_code="$?"
+
+if [ "$exit_code" -ne 0 ] || [ -z "$drivers" ]; then
+    log "ERROR" "GPU detection command failed"
+    echo "GPU detection failed"
+    exit 1
+fi
+
+log "INFO" "Detected drivers: $drivers"
+
+echo "Detected driver:"
+echo "$drivers"
+echo ""
+
+# Process each driver
+while IFS= read -r driver; do
+    [ -z "$driver" ] && continue
+
+    log "INFO" "Processing driver: $driver"
+    echo "Processing: $driver"
+
+    if echo "$driver" | grep -q "nvidia"; then
+        log "INFO" "Installing NVIDIA driver via nvidia-driver-install"
+
+        echo "Installing NVIDIA driver..."
+        nvidia-driver-install
+
+    elif echo "$driver" | grep -q "amdgpu\|ati"; then
+        log "INFO" "Installing AMD driver via amd-driver-install"
+
+        echo "Installing AMD driver..."
+        amd-driver-install
+
+    elif echo "$driver" | grep -q "intel"; then
+        log "INFO" "Installing Intel driver via intel-driver-install"
+
+        echo "Intel GPU detected - using built-in drivers"
+        intel-driver-install
+
+    else
+        echo "Unknown driver type: $driver"
+        exit 1
+    fi
+done <<< "$drivers"
+
+echo "All GPU drivers installed"
+log "INFO" "All GPU drivers installed successfully"

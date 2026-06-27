@@ -1,0 +1,341 @@
+#!/usr/bin/env bash
+
+set -o errexit    # Exit on error
+set -o nounset    # Exit on unset variables
+set -o pipefail   # Exit on pipe failure
+
+# Dry-run mode configuration
+DRY_RUN=${DRY_RUN:-false}
+
+# Logging configuration
+LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
+
+log() {
+    local level="$1"
+    local message="$2"
+    local timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    echo "[$timestamp] [$level] $message" >> "$LOG_FILE"
+
+    if [ "$level" = "ERROR" ] || [ "$level" = "WARNING" ]; then
+        echo "[$level] $message" >&2
+    fi
+}
+
+show_progress() {
+    local current="$1"
+    local total="$2"
+    local width=50
+
+    local percent=$((current * 100 / total))
+    local filled=$((current * width / total))
+    local empty=$((width - filled))
+
+    printf "\r["
+    printf "%${filled}s" "" | tr ' ' ' '
+    printf "%${empty}s" "" | tr ' ' ' '
+    printf "] %3d%%" "$percent"
+
+    if [ "$current" -eq "$total" ]; then
+        printf "\n"
+    fi
+}
+
+# Detect if running in live environment (Calamares installer context)
+is_live_environment() {
+    # Check common live environment indicators
+    if [ -f /run/calamares/live ]; then
+        return 0
+    fi
+
+    # Check for Calamares process
+    if pgrep -x calamares >/dev/null 2>&1; then
+        return 0
+    fi
+
+    # Check for live system markers
+    if [ -f /etc/calamares.conf ]; then
+        return 0
+    fi
+
+    # Check if running from live media (common paths)
+    if grep -q "live" /proc/cmdline 2>/dev/null; then
+        return 0
+    fi
+
+    # Check for aufs/overlay filesystems (typical in live systems)
+    if mount | grep -q "aufs\|overlay"; then
+        return 0
+    fi
+
+    return 1
+}
+
+create_backup() {
+    # Skip backup in live environment - nothing to back up on fresh install
+    if is_live_environment; then
+        log "INFO" "Live environment detected, skipping backup creation"
+        echo ""
+        return 0
+    fi
+
+    local backup_dir="/var/backups/gpu-drivers-$(date +%Y%m%d-%H%M%S)"
+
+    log "INFO" "Creating backup in $backup_dir"
+    mkdir -p "$backup_dir" || {
+        log "ERROR" "Failed to create backup directory"
+        return 1
+    }
+
+    # Backup current driver configs
+    if [ -d /etc/X11/xorg.conf.d/ ]; then
+        cp -r /etc/X11/xorg.conf.d/ "$backup_dir/" 2>/dev/null || true
+        log "INFO" "Backed up X11 configuration"
+    fi
+
+    if [ -f /etc/modprobe.d/nvidia.conf ]; then
+        cp /etc/modprobe.d/nvidia.conf "$backup_dir/" 2>/dev/null || true
+        log "INFO" "Backed up nvidia modprobe config"
+    fi
+
+    if [ -f /etc/mkinitcpio.conf ]; then
+        cp /etc/mkinitcpio.conf "$backup_dir/" 2>/dev/null || true
+        log "INFO" "Backed up mkinitcpio config"
+    fi
+
+    echo "$backup_dir"
+    log "INFO" "Backup created successfully: $backup_dir"
+}
+
+rollback() {
+    local backup_dir="$1"
+
+    # Skip rollback in live environment or if no backup was created
+    if [ -z "$backup_dir" ]; then
+        log "INFO" "No backup directory provided, skipping rollback"
+        return 0
+    fi
+
+    if is_live_environment; then
+        log "INFO" "Live environment detected, skipping rollback"
+        return 0
+    fi
+
+    if [ -d "$backup_dir" ]; then
+        log "INFO" "Rolling back from backup: $backup_dir"
+
+        if [ -d "$backup_dir/xorg.conf.d" ]; then
+            cp -r "$backup_dir/xorg.conf.d"/* /etc/X11/xorg.conf.d/ 2>/dev/null || true
+        fi
+
+        if [ -f "$backup_dir/nvidia.conf" ]; then
+            cp "$backup_dir/nvidia.conf" /etc/modprobe.d/ 2>/dev/null || true
+        fi
+
+        if [ -f "$backup_dir/mkinitcpio.conf" ]; then
+            cp "$backup_dir/mkinitcpio.conf" /etc/ 2>/dev/null || true
+        fi
+
+        log "INFO" "Rollback completed"
+        return 0
+    else
+        log "ERROR" "Backup directory not found: $backup_dir"
+        return 1
+    fi
+}
+
+check_kernel_compatibility() {
+    local driver="$1"
+    local kernel_version=$(uname -r)
+
+    log "INFO" "Checking compatibility with kernel $kernel_version"
+
+    # Extract major.minor version
+    local kernel_major=$(echo "$kernel_version" | cut -d'.' -f1)
+    local kernel_minor=$(echo "$kernel_version" | cut -d'.' -f2)
+
+    case "$driver" in
+        nvidia-dkms|nvidia-open-dkms)
+            # NVIDIA drivers may have issues with very new kernels
+            if [ "$kernel_major" -eq 6 ] && [ "$kernel_minor" -ge 8 ]; then
+                log "WARNING" "NVIDIA drivers may have compatibility issues with kernel $kernel_version"
+
+                # Auto-accept if in live environment (Calamares installer)
+                if is_live_environment; then
+                    log "INFO" "Live environment detected, auto-accepting kernel compatibility warning"
+                    echo "WARNING: Your kernel version ($kernel_version) is very new. NVIDIA drivers may not be fully compatible." >&2
+                    echo "Live environment detected - proceeding automatically." >&2
+                    return 0
+                fi
+
+                # Interactive prompt for non-live environments
+                echo "WARNING: Your kernel version ($kernel_version) is very new. NVIDIA drivers may not be fully compatible." >&2
+                read -p "Continue anyway? (y/N): " response
+                if [[ ! "$response" =~ ^[Yy]$ ]]; then
+                    log "INFO" "User declined to continue with potentially incompatible kernel"
+                    return 1
+                fi
+                log "INFO" "User accepted kernel compatibility warning"
+            fi
+            ;;
+    esac
+
+    return 0
+}
+
+check_package_availability() {
+    local packages="$1"
+    local missing_packages=()
+
+    log "INFO" "Checking package availability..."
+
+    for pkg in $packages; do
+        if ! pacman -Si "$pkg" >/dev/null 2>&1; then
+            missing_packages+=("$pkg")
+            log "WARNING" "Package not found in repositories: $pkg"
+        fi
+    done
+
+    if [ ${#missing_packages[@]} -gt 0 ]; then
+        log "ERROR" "Missing packages: ${missing_packages[*]}"
+        echo "ERROR: The following packages are not available: ${missing_packages[*]}" >&2
+        return 1
+    fi
+
+    log "INFO" "All packages are available"
+    return 0
+}
+
+check_privileges() {
+    if [ "$EUID" -eq 0 ]; then
+        log "WARNING" "Running as root. This is acceptable but consider using sudo for specific commands."
+        return 0
+    fi
+
+    # Check if user has sudo privileges
+    if ! sudo -n true 2>/dev/null; then
+        log "ERROR" "Root privileges required. Please run with sudo."
+        echo "ERROR: Root privileges required. Please run with sudo." >&2
+        return 1
+    fi
+
+    return 0
+}
+
+# NVIDIA Driver Installation Script
+wait_for_pacman() {
+    local seconds=0
+    while [ -e "/var/lib/pacman/db.lck" ]; do
+        echo "Waiting for pacman..."
+        sleep 5
+        seconds=$((seconds + 5))
+        [ "$seconds" -ge 30 ] && rm -f /var/lib/pacman/db.lck
+    done
+}
+
+is_laptop() {
+    # Check if battery exists
+    if [ -d /sys/class/power_supply/BAT* ] || [ -d /sys/class/power_supply/battery ]; then
+        return 0
+    fi
+
+    # Check chassis type
+    chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)
+    # 8=Portable, 9=Laptop, 10=Notebook, 14=Sub Notebook
+    if [ "$chassis" = "8" ] || [ "$chassis" = "9" ] || [ "$chassis" = "10" ] || [ "$chassis" = "14" ]; then
+        return 0
+    fi
+
+    return 1
+}
+
+install_nvidia_driver() {
+    # Dry-run check
+    if [ "$DRY_RUN" = "true" ]; then
+        log "INFO" "Running NVIDIA driver installation in dry-run mode"
+        echo "DRY RUN: NVIDIA driver installation script"
+        echo "DRY RUN: Would check for NVIDIA GPU using gpu-detect"
+        echo "DRY RUN: Would install packages: nvidia-open-dkms nvidia-utils nvidia-settings"
+        echo "DRY RUN: Would check if system is a laptop and add nvidia-prime if needed"
+        echo "DRY RUN: Would check for multilib and add lib32-nvidia-utils if available"
+        echo "DRY RUN: Would run mkinitcpio -P if kernel exists"
+        return 0
+    fi
+
+    log "INFO" "Starting NVIDIA driver installation"
+
+    # Check privileges
+    check_privileges || return 1
+
+    driver=$(gpu-detect | grep nvidia | head -1) || {
+        log "ERROR" "Failed to run gpu-detect"
+        echo "Driver detection failed"
+        return 1
+    }
+    exit_code="$?"
+
+    log "INFO" "Detected NVIDIA driver: $driver"
+
+    if [ "$exit_code" -ne 0 ] || [ -z "$driver" ]; then
+        echo "Driver detection failed"
+        return 1
+    fi
+
+    # Only proceed if NVIDIA driver is detected
+    if ! echo "$driver" | grep -q "nvidia"; then
+        echo "Not an NVIDIA GPU"
+        return 1
+    fi
+
+    log "INFO" "Installing NVIDIA driver: $driver"
+    echo "Installing: $driver"
+
+    # Base packages for all NVIDIA drivers
+    packages="$driver nvidia-utils nvidia-settings"
+
+    # Check kernel compatibility
+    check_kernel_compatibility "$driver" || {
+        log "ERROR" "Kernel compatibility check failed"
+        return 1
+    }
+
+    # Add laptop-specific packages
+    if is_laptop; then
+        log "INFO" "Laptop detected, adding nvidia-prime package"
+
+        echo "Laptop detected, adding nvidia-prime"
+        packages="$packages nvidia-prime"
+    fi
+
+    # Add lib32 support if multilib is enabled
+    if pacman -Sl multilib &>/dev/null; then
+        packages="$packages lib32-nvidia-utils"
+    fi
+
+    wait_for_pacman
+
+    # Pre-check package availability
+    check_package_availability "$packages" || {
+        log "ERROR" "Aborting installation due to missing packages"
+        return 1
+    }
+
+    if pacman -S --needed --noconfirm "$packages"; then
+        log "INFO" "NVIDIA driver installed successfully"
+
+        echo "Driver installed successfully"
+        [ -f /boot/vmlinuz-linux ] && mkinitcpio -P
+        return 0
+    else
+        log "ERROR" "NVIDIA driver installation failed, attempting rollback"
+        echo "Installation failed, attempting rollback..."
+        rollback "$backup_dir" || {
+            log "ERROR" "Rollback also failed! Manual intervention required."
+            echo "ERROR: Rollback failed! Manual intervention required." >&2
+        }
+        return 1
+    fi
+}
+
+install_nvidia_driver
