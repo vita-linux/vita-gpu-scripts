@@ -33,7 +33,7 @@ show_progress() {
     local empty=$((width - filled))
 
     printf "\r["
-    printf "%${filled}s" "" | tr ' ' ' '
+    printf "%${filled}s" "" | tr ' ' '#'
     printf "%${empty}s" "" | tr ' ' ' '
     printf "] %3d%%" "$percent"
 
@@ -74,7 +74,7 @@ log "INFO" "Starting master GPU driver installation"
 # Check privileges
 check_privileges || exit 1
 
-drivers=$(gpu-detect)
+drivers=$(./gpu-detect) || true
 exit_code="$?"
 
 if [ "$exit_code" -ne 0 ] || [ -z "$drivers" ]; then
@@ -100,19 +100,19 @@ while IFS= read -r driver; do
         log "INFO" "Installing NVIDIA driver via nvidia-driver-install"
 
         echo "Installing NVIDIA driver..."
-        nvidia-driver-install
+        ./nvidia-driver-install
 
     elif echo "$driver" | grep -q "amdgpu\|ati"; then
         log "INFO" "Installing AMD driver via amd-driver-install"
 
         echo "Installing AMD driver..."
-        amd-driver-install
+        ./amd-driver-install
 
     elif echo "$driver" | grep -q "intel"; then
         log "INFO" "Installing Intel driver via intel-driver-install"
 
         echo "Intel GPU detected - using built-in drivers"
-        intel-driver-install
+        ./intel-driver-install
 
     else
         echo "Unknown driver type: $driver"

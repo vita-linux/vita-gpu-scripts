@@ -132,6 +132,7 @@ check_hybrid_graphics() {
         else
             echo "DRY RUN: Would install switcheroo-control and enable its service" >&2
         fi
+    fi
 }
 
 # Universal GPU Detection Script
@@ -261,7 +262,11 @@ detect_amd() {
 
     if [ -z "$device_id" ]; then
         log "WARNING" "Could not extract AMD device ID, defaulting to amdgpu driver"
-        echo "xf86-video-amdgpu"  # Default to modern driver
+        if pacman -Qq xlibre-xserver &>/dev/null; then
+            echo "xlibre-video-amdgpu"  # Default to modern driver
+        else
+            echo "xf86-video-amdgpu"
+        fi
         return 0
     fi
 
@@ -282,10 +287,17 @@ detect_amd() {
 
     # GCN and newer (Southern Islands+): amdgpu
     if [ "$device_dec" -ge $((0x6600)) ]; then
-        echo "xf86-video-amdgpu"
-
+        if pacman -Qq xlibre-xserver &>/dev/null; then
+            echo "xlibre-video-amdgpu"
+        else
+            echo "xf86-video-amdgpu"
+        fi
     else
-        echo "xf86-video-ati"  # Legacy radeon driver
+        if pacman -Qq xlibre-xserver &>/dev/null; then
+            echo "xlibre-video-ati"  # Legacy radeon driver
+        else
+            echo "xf86-video-ati"
+        fi
     fi
 }
 

@@ -90,14 +90,11 @@ install_intel_driver() {
     # Check privileges
     check_privileges || return 1
 
-    driver=$(gpu-detect | grep intel | head -1) || {
-        log "ERROR" "Failed to run gpu-detect"
-        echo "Driver detection failed"
-        return 1
-    }
+    driver=$(./gpu-detect | grep intel | head -1) || true
     exit_code="$?"
-
+        
     log "INFO" "Detected Intel driver: $driver"
+
 
     if [ "$exit_code" -ne 0 ] || [ -z "$driver" ]; then
         echo "Driver detection failed"
@@ -128,7 +125,7 @@ install_intel_driver() {
         return 1
     }
 
-    if pacman -S --needed --noconfirm "$packages"; then
+    if pacman -S --needed --noconfirm $packages; then
         log "INFO" "Intel vulkan installed successfully"
         echo "Intel Vulkan installed successfully"
         [ -f /boot/vmlinuz-linux ] && mkinitcpio -P

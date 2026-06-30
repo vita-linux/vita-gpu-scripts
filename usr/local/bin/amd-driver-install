@@ -79,7 +79,7 @@ install_amd_driver() {
         log "INFO" "Running AMD driver installation in dry-run mode"
         echo "DRY RUN: AMD driver installation script"
         echo "DRY RUN: Would check for AMD GPU using gpu-detect"
-        echo "DRY RUN: Would install packages: xf86-video-amdgpu mesa vulkan-radeon"
+        echo "DRY RUN: Would install packages: xf86/xlibre-video-amdgpu mesa vulkan-radeon"
         echo "DRY RUN: Would check for multilib and add lib32-vulkan-radeon if available"
         echo "DRY RUN: Would run mkinitcpio -P if kernel exists"
         return 0
@@ -90,11 +90,7 @@ install_amd_driver() {
     # Check privileges
     check_privileges || return 1
 
-    driver=$(gpu-detect | grep -E "amdgpu|ati" | head -1) || {
-        log "ERROR" "Failed to run gpu-detect"
-        echo "Driver detection failed"
-        return 1
-    }
+    driver=$(./gpu-detect | grep -E "amdgpu|ati" | head -1) || true 
 
     if [ -z "$driver" ]; then
         log "ERROR" "No AMD driver detected"
@@ -116,12 +112,12 @@ install_amd_driver() {
     wait_for_pacman
 
     # Pre-check package availability
-    check_package_availability "$packages" || {
+    check_package_availability $packages || {
         log "ERROR" "Aborting installation due to missing packages"
         return 1
     }
 
-    if pacman -S --needed --noconfirm "$packages"; then
+    if pacman -S --needed --noconfirm $packages; then
         log "INFO" "AMD driver installed successfully"
         echo "Driver installed successfully"
         [ -f /boot/vmlinuz-linux ] && mkinitcpio -P

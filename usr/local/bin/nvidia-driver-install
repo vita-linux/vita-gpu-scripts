@@ -236,14 +236,18 @@ wait_for_pacman() {
 
 is_laptop() {
     # Check if battery exists
-    if [ -d /sys/class/power_supply/BAT* ] || [ -d /sys/class/power_supply/battery ]; then
+    local batteries=(/sys/class/power_supply/BAT*)
+    if [ -e "${batteries[0]}" ] || [ -d /sys/class/power_supply/battery ]; then
         return 0
     fi
 
     # Check chassis type
     chassis=$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)
     # 8=Portable, 9=Laptop, 10=Notebook, 14=Sub Notebook
-    if [ "$chassis" = "8" ] || [ "$chassis" = "9" ] || [ "$chassis" = "10" ] || [ "$chassis" = "14" ]; then
+    if [ "$chassis" = "8" ] || \
+        [ "$chassis" = "9" ] || \
+        [ "$chassis" = "10" ] || \
+        [ "$chassis" = "14" ]; then
         return 0
     fi
 
@@ -268,11 +272,10 @@ install_nvidia_driver() {
     # Check privileges
     check_privileges || return 1
 
-    driver=$(gpu-detect | grep nvidia | head -1) || {
-        log "ERROR" "Failed to run gpu-detect"
-        echo "Driver detection failed"
-        return 1
-    }
+    local backup_dir=""
+    backup_dir=$(create_backup)
+
+    driver=$(./gpu-detect | grep nvidia | head -1) || true
     exit_code="$?"
 
     log "INFO" "Detected NVIDIA driver: $driver"
@@ -292,7 +295,7 @@ install_nvidia_driver() {
     echo "Installing: $driver"
 
     # Base packages for all NVIDIA drivers
-    packages="$driver nvidia-utils nvidia-settings"
+    packages="$driver nvidia-utils nvidia-settings opencl-nvidia"
 
     # Check kernel compatibility
     check_kernel_compatibility "$driver" || {
@@ -310,20 +313,19 @@ install_nvidia_driver() {
 
     # Add lib32 support if multilib is enabled
     if pacman -Sl multilib &>/dev/null; then
-        packages="$packages lib32-nvidia-utils"
+        packages="$packages lib32-nvidia-utils lib32-opencl-nvidia"
     fi
 
     wait_for_pacman
 
     # Pre-check package availability
-    check_package_availability "$packages" || {
+    check_package_availability $packages || {
         log "ERROR" "Aborting installation due to missing packages"
         return 1
     }
 
-    if pacman -S --needed --noconfirm "$packages"; then
+    if pacman -S --needed --noconfirm $packages; then
         log "INFO" "NVIDIA driver installed successfully"
-
         echo "Driver installed successfully"
         [ -f /boot/vmlinuz-linux ] && mkinitcpio -P
         return 0
