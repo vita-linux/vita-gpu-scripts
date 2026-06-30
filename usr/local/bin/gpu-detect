@@ -106,6 +106,34 @@ fallback_detection() {
     return 1
 }
 
+check_hybrid_graphics() {
+    local gpu_count
+    # Count how many unique video lines are detected
+    gpu_count=$(echo "$gpu_info" | wc -l)
+
+    if [ "$gpu_count" -gt 1 ]; then
+        log "INFO" "Multiple GPUs detected ($gpu_count). Configuring hybrid graphics management..."
+        echo "Dual/Hybrid GPU environment detected!" >&2
+
+        # 1. Install the package if pacman is available and we are on a live system
+        if [ "$DRY_RUN" = "false" ]; then
+            if command -v pacman >/dev/null 2>&1; then
+                log "INFO" "Installing switcheroo-control via pacman..."
+                sudo pacman -S --noconfirm --needed switcheroo-control >&2 || {
+                    log "WARNING" "Pacman installation failed (might be in an uninitialized chroot)."
+                }
+            fi
+
+            # 2. Enable and start the system service
+            log "INFO" "Enabling and starting switcheroo-control system service..."
+            sudo systemctl enable --now switcheroo-control.service 2>/dev/null || {
+                log "WARNING" "Could not start switcheroo-control daemon directly (expected during chroot/build phase)."
+            }
+        else
+            echo "DRY RUN: Would install switcheroo-control and enable its service" >&2
+        fi
+}
+
 # Universal GPU Detection Script
 detect_gpu() {
     # Dry-run check
@@ -167,6 +195,16 @@ detect_gpu() {
             detection_result="$detection_result"$'\n'"intel"
         else
             detection_result="intel"
+        fi
+    fi
+
+    local hybrid_pkgs
+    hybrid_pkgs=$(check_hybrid_graphics)
+    if [ -n "$hybrid_pkgs" ]; then
+        if [ -n "$detection_result" ]; then
+            detection_result="$detection_result"$'\n'"$hybrid_pkgs"
+        else
+            detection_result="$hybrid_pkgs"
         fi
     fi
 
