@@ -7,6 +7,8 @@ set -o pipefail   # Exit on pipe failure
 # Dry-run mode configuration
 DRY_RUN=${DRY_RUN:-false}
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+
 # Logging configuration
 LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
 
@@ -90,7 +92,7 @@ install_intel_driver() {
     # Check privileges
     check_privileges || return 1
 
-    driver=$(./gpu-detect | grep intel | head -1) || true
+    driver=$("$SCRIPT_DIR/gpu-detect" | grep intel | head -1) || true
     exit_code="$?"
         
     log "INFO" "Detected Intel driver: $driver"
@@ -107,7 +109,7 @@ install_intel_driver() {
         return 1
     fi
 
-    packages="$driver vulkan-intel"
+    packages="vulkan-intel intel-media-driver"
 
     log "INFO" "Installing Intel GPU support packages: $packages"
     echo "Installing Intel GPU support packages"

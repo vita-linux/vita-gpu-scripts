@@ -7,6 +7,8 @@ set -o pipefail   # Exit on pipe failure
 # Dry-run mode configuration
 DRY_RUN=${DRY_RUN:-false}
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+
 # Logging configuration
 LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
 
@@ -275,7 +277,7 @@ install_nvidia_driver() {
     local backup_dir=""
     backup_dir=$(create_backup)
 
-    driver=$(./gpu-detect | grep nvidia | head -1) || true
+    driver=$("$SCRIPT_DIR/gpu-detect" | grep nvidia | head -1) || true
     exit_code="$?"
 
     log "INFO" "Detected NVIDIA driver: $driver"

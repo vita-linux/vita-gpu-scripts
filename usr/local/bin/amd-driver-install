@@ -7,6 +7,8 @@ set -o pipefail   # Exit on pipe failure
 # Dry-run mode configuration
 DRY_RUN=${DRY_RUN:-false}
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)
+
 # Logging configuration
 LOG_FILE="${LOG_FILE:-/var/log/gpu-detection.log}"
 
@@ -90,7 +92,7 @@ install_amd_driver() {
     # Check privileges
     check_privileges || return 1
 
-    driver=$(./gpu-detect | grep -E "amdgpu|ati" | head -1) || true 
+    driver=$("$SCRIPT_DIR/gpu-detect" | grep -E "amdgpu|ati" | head -1) || true 
 
     if [ -z "$driver" ]; then
         log "ERROR" "No AMD driver detected"
